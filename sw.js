@@ -1,4 +1,4 @@
-const CACHE = 'renju-v1';
+const CACHE = 'renju-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -31,6 +31,22 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+
+  // 页面导航:优先网络(拿最新版),离线时回退缓存
+  if (e.request.mode === 'navigate') {
+    e.respondWith(
+      fetch(e.request)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(e.request, copy));
+          return res;
+        })
+        .catch(() => caches.match(e.request))
+    );
+    return;
+  }
+
+  // 静态资源:缓存优先,miss 后回源并缓存
   e.respondWith(
     caches.match(e.request).then((cached) => {
       if (cached) return cached;

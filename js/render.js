@@ -26,8 +26,17 @@ const Render = {
   },
 
   resize() {
-    const avail = Math.min(window.innerWidth, window.innerHeight);
-    const size = Math.min(avail - 24, 620);
+    // 扣除顶部栏/控件/提示的高度,棋盘在横屏时也能完整放下(不被裁切)
+    const el = (sel) => document.querySelector(sel);
+    const appEl = el('#app');
+    const cs = appEl ? getComputedStyle(appEl) : null;
+    const padV = cs ? (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) : 0;
+    const gap = cs ? (parseFloat(cs.gap) || 10) : 10;
+    const usedH = ['#topbar', '#controls', '#hint'].reduce(
+      (s, sel) => s + (el(sel)?.offsetHeight || 0), 0) + padV + gap * 3;
+    const availW = window.innerWidth - 24;
+    const availH = window.innerHeight - usedH;
+    const size = Math.max(200, Math.min(availW, availH, 620));
     const dpr = window.devicePixelRatio || 1;
     this.canvas.style.width = size + 'px';
     this.canvas.style.height = size + 'px';

@@ -6,7 +6,6 @@ const WHITE = 2;
 class Game {
   constructor() {
     this.board = Array.from({ length: SIZE }, () => Array(SIZE).fill(EMPTY));
-    this.history = [];
     this.current = BLACK;
     this.winner = null;
     this.lastMove = null;
@@ -25,7 +24,6 @@ class Game {
     if (this.winner || !this.isEmpty(r, c)) return false;
     const color = this.current;
     this.board[r][c] = color;
-    this.history.push({ r, c, color });
     this.lastMove = { r, c };
     this.moveCount++;
     const win = this.checkWin(r, c);

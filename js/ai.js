@@ -1,4 +1,4 @@
-// 五子棋规则 AI —— 纯威胁形状检测,无 minimax
+// 五子棋规则 AI —— 威胁形状检测 + 威胁空间搜索(VCF),无全局评分/minimax
 // 威胁等级(从低到高)
 const T = {
   NONE: 0,
@@ -21,27 +21,52 @@ function isOpen(board, r, c, dr, dc, k) {
 function evalDir(board, r, c, player, dr, dc) {
   let best = T.NONE;
   for (let w = -4; w <= 0; w++) {
-    let x = 0, blocked = false, emptyIdx = -1;
+    let blocked = false;
+    const stones = [];   // 窗口内 player 格子的窗口索引(含中心落子)
+    const empties = [];  // 窗口内空位的窗口索引
     for (let k = w; k < w + 5; k++) {
-      if (k === 0) { x++; continue; }
+      const idx = k - w;
+      if (k === 0) { stones.push(idx); continue; }
       const rr = r + dr * k, cc = c + dc * k;
       if (rr < 0 || cc < 0 || rr >= SIZE || cc >= SIZE) { blocked = true; break; }
       const v = board[rr][cc];
-      if (v === EMPTY) { emptyIdx = k - w; continue; }
-      if (v === player) x++;
+      if (v === EMPTY) empties.push(idx);
+      else if (v === player) stones.push(idx);
       else { blocked = true; break; }
     }
     if (blocked) continue;
-    const both = isOpen(board, r, c, dr, dc, w - 1) && isOpen(board, r, c, dr, dc, w + 5);
+    const x = stones.length;
     let t;
-    if (x >= 5) t = T.FIVE;
-    else if (x === 4) {
-      // 四连必须连续才算活四;有缺口(如 x x _ x x)只是冲四,堵缺口即可解
-      const contiguous = emptyIdx === -1 || emptyIdx === 0 || emptyIdx === 4;
-      t = contiguous && both ? T.LIVE_FOUR : T.RUSH_FOUR;
-    } else if (x === 3) t = both ? T.LIVE_THREE : T.SLEEP_THREE;
-    else if (x === 2) t = both ? T.LIVE_TWO : T.NONE;
-    else t = T.NONE;
+    if (x >= 5) {
+      t = T.FIVE;
+    } else if (x === 4) {
+      // 唯一空位在两端且外侧开放 → 活四;空位在中间(跳四)或外侧被封 → 冲四
+      const gap = empties[0];
+      let live = false;
+      if (gap === 0) live = isOpen(board, r, c, dr, dc, w + 5);
+      else if (gap === 4) live = isOpen(board, r, c, dr, dc, w - 1);
+      t = live ? T.LIVE_FOUR : T.RUSH_FOUR;
+    } else if (x === 3) {
+      // 活三:三子近似连续(≤1 个内部缺口)且两端开放;
+      // 全散(如 X_X_X,内部缺口≥2)降为眠三
+      const mn = Math.min(...stones), mx = Math.max(...stones);
+      const innerGaps = empties.filter(i => i > mn && i < mx).length;
+      if (innerGaps >= 2) {
+        t = T.SLEEP_THREE;
+      } else {
+        const leftOpen = mn === 0 ? isOpen(board, r, c, dr, dc, w - 1)
+                                  : empties.includes(mn - 1);
+        const rightOpen = mx === 4 ? isOpen(board, r, c, dr, dc, w + 5)
+                                   : empties.includes(mx + 1);
+        t = (leftOpen && rightOpen) ? T.LIVE_THREE : T.SLEEP_THREE;
+      }
+    } else if (x === 2) {
+      const leftOpen = isOpen(board, r, c, dr, dc, w - 1);
+      const rightOpen = isOpen(board, r, c, dr, dc, w + 5);
+      t = (leftOpen && rightOpen) ? T.LIVE_TWO : T.NONE;
+    } else {
+      t = T.NONE;
+    }
     if (t > best) best = t;
   }
   return best;
@@ -128,33 +153,169 @@ function pickAmateur(evals, n) {
   return best || evals[0];
 }
 
-function aiMoveHard(board, player) {
-  const evals = getCandidates(board).map(({ r, c }) => ({ r, c, ...evaluateCell(board, r, c, player) }));
-  const byAtk = (t) => evals.filter(e => e.atk === t);
-  const byDef = (t) => evals.filter(e => e.def === t);
-  let m;
+// ---- 威胁空间搜索(VCF:连冲取胜) ----
 
-  // 1. 我能五连 → 直接赢
-  if ((m = byAtk(T.FIVE)).length) return pickRandom(m);
-  // 2. 对手要五连 → 堵
-  if ((m = byDef(T.FIVE)).length) return pickRandom(m);
-  // 3. 我能活四 → 做(必胜)
-  if ((m = byAtk(T.LIVE_FOUR)).length) return pickRandom(m);
-  // 4. 对手活四 → 堵
-  if ((m = byDef(T.LIVE_FOUR)).length) return pickRandom(m);
-  // 5. 对手冲四 → 必须堵(否则下一手输)
-  if ((m = byDef(T.RUSH_FOUR)).length) return pickRandom(m);
-  // 6. 一手造两条强线(冲四活三 / 双三)→ 强攻
-  const combo = evals.filter(e => e.atkDirs.filter(x => x >= T.LIVE_THREE).length >= 2);
-  if (combo.length) return pickRandom(combo);
-  // 7. 做单线冲四 / 活三(优先冲四)
-  m = evals.filter(e => e.atk === T.RUSH_FOUR || e.atk === T.LIVE_THREE);
-  if (m.length) return pickBest(m, e => e.atk);
-  // 8. 堵对手活三(尽量一子多堵)
-  m = evals.filter(e => e.def === T.LIVE_THREE);
-  if (m.length) return pickBest(m, e => e.defMulti * 100 + e.atk);
-  // 9. 兜底:攻守加权 + 抱团启发
-  return pickBest(evals, e => e.atk * 100 + e.def * 80 + neighborScore(board, e.r, e.c, player));
+// 假设 (r,c) 为 player 的空子,检查方向 (dr,dc) 上是否成五
+function makesFiveAt(board, r, c, player, dr, dc) {
+  let count = 1;
+  for (const s of [1, -1]) {
+    let rr = r + dr * s, cc = c + dc * s;
+    while (rr >= 0 && cc >= 0 && rr < SIZE && cc < SIZE && board[rr][cc] === player) {
+      count++;
+      rr += dr * s;
+      cc += dc * s;
+    }
+  }
+  return count >= 5;
+}
+
+// 我落 M 后,对手为阻止我成五必须堵住的点集合(去重)
+function blockPoints(board, M, player) {
+  const seen = new Set();
+  const pts = [];
+  for (const [dr, dc] of DIRS) {
+    for (let k = -4; k <= 4; k++) {
+      if (k === 0) continue;
+      const rr = M.r + dr * k, cc = M.c + dc * k;
+      if (rr < 0 || cc < 0 || rr >= SIZE || cc >= SIZE) continue;
+      if (board[rr][cc] !== EMPTY) continue;
+      if (makesFiveAt(board, rr, cc, player, dr, dc)) {
+        const key = rr * SIZE + cc;
+        if (!seen.has(key)) { seen.add(key); pts.push({ r: rr, c: cc }); }
+      }
+    }
+  }
+  return pts;
+}
+
+function opponentHasFive(board, opp) {
+  for (const { r, c } of getCandidates(board)) {
+    if (evaluateCell(board, r, c, opp).atk === T.FIVE) return true;
+  }
+  return false;
+}
+
+// 递归搜连冲杀棋:每次我下出冲四,对手被迫堵;直到成五/活四即胜。
+// 返回一个必胜的首手;找不到或超出预算返回 null。
+function findVCFWin(board, player, depth, budget) {
+  if (depth <= 0 || budget.nodes <= 0) return null;
+  const opp = 3 - player;
+  const evals = getCandidates(board).map(({ r, c }) => ({ r, c, ...evaluateCell(board, r, c, player) }));
+
+  // 一手成五 / 活四 = 必赢
+  for (const e of evals) {
+    if (e.atk >= T.LIVE_FOUR) return { r: e.r, c: e.c };
+  }
+
+  // 冲四逼迫链
+  for (const e of evals) {
+    if (e.atk !== T.RUSH_FOUR) continue;
+    if (budget.nodes-- <= 0) return null;
+    const sim = board.map(row => row.slice());
+    sim[e.r][e.c] = player;
+    // 对手当下能成五 → 我冲四无效(对手先赢)
+    if (opponentHasFive(sim, opp)) continue;
+    const blocks = blockPoints(sim, { r: e.r, c: e.c }, player);
+    // 双冲四:堵不过来,必赢
+    if (blocks.length >= 2) return { r: e.r, c: e.c };
+    if (blocks.length === 1) {
+      const b = blocks[0];
+      const sim2 = sim.map(row => row.slice());
+      sim2[b.r][b.c] = opp;
+      if (findVCFWin(sim2, player, depth - 1, budget)) return { r: e.r, c: e.c };
+    }
+  }
+  return null;
+}
+
+// 我落 M 后,对手最强的单步威胁(从对手候选点里取最大 atk)
+function strongestOppThreat(board, opp) {
+  let best = T.NONE;
+  for (const { r, c } of getCandidates(board)) {
+    const a = evaluateCell(board, r, c, opp).atk;
+    if (a > best) best = a;
+    if (best >= T.LIVE_FOUR) break; // 已够致命,提前退出
+  }
+  return best;
+}
+
+// 安全判定:落 M 后对手不能立即/下一步反杀。
+// 对手能造成 FIVE → 必死;对手有活三/冲四/活四级威胁时,必须自己也做出冲四+
+// (用进攻逼对手先应我),否则不安全。
+function isSafe(board, M, myAtk, player) {
+  const opp = 3 - player;
+  const sim = placeStone(board, M.r, M.c, player);
+  const oppBest = strongestOppThreat(sim, opp);
+
+  if (oppBest === T.FIVE) return false;      // 对手直接成五,必死
+  if (oppBest >= T.LIVE_FOUR) return false;  // 对手活四,下一手成五,已挡不住
+  if (oppBest < T.LIVE_THREE) return true;   // 对手无即时威胁,安全
+
+  // 对手有活三/冲四级威胁:我的落子必须能逼对手先应我
+  if (myAtk >= T.LIVE_FOUR) return true;     // 我活四/成五,对手只能堵我
+  if (myAtk === T.RUSH_FOUR) {
+    const blocks = blockPoints(sim, M, player);
+    if (blocks.length >= 2) return true;     // 双冲四,堵不过来,我胜
+    if (blocks.length === 1) {
+      // 对手被迫堵这一点,但不能顺带成五/活四反杀
+      const b = blocks[0];
+      return evaluateCell(sim, b.r, b.c, opp).atk < T.LIVE_FOUR;
+    }
+    return false;
+  }
+  return false; // 我只有活三/眠三,无法逼迫对手,不安全
+}
+
+// 主动进攻度分组 + 惯性评分
+const comboDirs = (e) => e.atkDirs.filter(x => x >= T.LIVE_THREE).length;
+
+function aiMoveHard(board, player) {
+  const opp = 3 - player;
+  const cands = getCandidates(board);
+  const evals = cands.map(({ r, c }) => ({ r, c, ...evaluateCell(board, r, c, player) }));
+
+  // 1. 直接取胜:成五 / 活四
+  const wins = evals.filter(e => e.atk >= T.LIVE_FOUR);
+  if (wins.length) return pickBest(wins, e => e.atk * 10 + e.defMulti);
+
+  // 2. 连冲杀棋(VCF)
+  const forcing = findVCFWin(board, player, 8, { nodes: 4000 });
+  if (forcing) return forcing;
+
+  const g2 = evals.filter(e => comboDirs(e) >= 2);      // 一手双威胁(冲四活三/双三)
+  const g1 = evals.filter(e => e.atk === T.RUSH_FOUR);  // 一手冲四
+  const g3 = evals.filter(e => e.atk === T.LIVE_THREE); // 一手活三
+  const g4 = evals.filter(e => e.def >= T.LIVE_THREE);  // 堵对手活三/冲四
+
+  const score = (e) => e.atk * 100 + e.def * 40 + e.defMulti * 30 + neighborScore(board, e.r, e.c, player);
+
+  // 3. 对手当前无即时威胁(≤眠三):所有候选都安全,按主动性直接挑
+  if (strongestOppThreat(board, opp) <= T.SLEEP_THREE) {
+    const pool = (g2.length && g2) || (g1.length && g1) || (g3.length && g3) || evals;
+    return pickBest(pool, score);
+  }
+
+  // 4. 对手有活三/冲四/活四/成五:必须逐手做安全检查,只走安全的
+  for (const group of [g2, g1, g3, g4]) {
+    if (!group.length) continue;
+    const safe = group.filter(e => isSafe(board, e, e.atk, player));
+    if (safe.length) return pickBest(safe, score);
+  }
+
+  // 5. 全部不安全:全候选里找安全的(通常是堵点);再没有就是被逼到绝路
+  const fallback = evals.filter(e => isSafe(board, e, e.atk, player));
+  if (fallback.length) return pickBest(fallback, score);
+
+  // 6. 绝路:damage control,让对手威胁最小、自损最小
+  const scored = evals.map(e => ({ ...e, oppBest: strongestOppThreat(placeStone(board, e.r, e.c, player), opp) }));
+  const min = Math.min(...scored.map(e => e.oppBest));
+  return pickBest(scored.filter(e => e.oppBest === min), e => e.atk * 100 + neighborScore(board, e.r, e.c, player));
+}
+
+function placeStone(board, r, c, player) {
+  const sim = board.map(row => row.slice());
+  sim[r][c] = player;
+  return sim;
 }
 
 function aiMoveEasy(board, player) {

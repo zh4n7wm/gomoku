@@ -7,6 +7,8 @@ const app = {
 };
 window.app = app;
 
+let aiTimer = null; // AI 落子定时器句柄,新一局时取消,避免旧定时器污染新棋盘
+
 const $ = (sel) => document.querySelector(sel);
 
 function setStatus(text) {
@@ -24,6 +26,8 @@ function hideOverlay() {
 }
 
 function newGame() {
+  clearTimeout(aiTimer);
+  aiTimer = null;
   app.game = new Game();
   app.busy = false;
   hideOverlay();
@@ -33,36 +37,31 @@ function newGame() {
   if (app.game.current !== app.human) scheduleAi();
 }
 
-function afterMove() {
-  if (app.game.winner) return endGame(app.game.winner);
+// AI 走一步并结算
+function doAiMove() {
+  const mv = aiMove(app.game.board, app.ai, app.difficulty);
+  if (!mv) { app.busy = false; return; } // 防御性兜底:理论上 aiMove 恒有解
+  app.game.place(mv.r, mv.c);
+  app.busy = false;
   Render.draw(app.game);
-  if (app.game.current !== app.human) {
-    setStatus('AI 思考中…');
-    app.busy = true;
-    setTimeout(() => {
-      const mv = aiMove(app.game.board, app.ai, app.difficulty);
-      app.game.place(mv.r, mv.c);
-      app.busy = false;
-      Render.draw(app.game);
-      if (app.game.winner) return endGame(app.game.winner);
-      setStatus(app.game.current === BLACK ? '黑棋落子' : '白棋落子');
-    }, 280);
-  } else {
-    setStatus(app.game.current === BLACK ? '黑棋落子' : '白棋落子');
-  }
+  if (app.game.winner) return endGame(app.game.winner);
+  setStatus(app.game.current === BLACK ? '黑棋落子' : '白棋落子');
 }
 
 function scheduleAi() {
   app.busy = true;
   setStatus('AI 思考中…');
-  setTimeout(() => {
-    const mv = aiMove(app.game.board, app.ai, app.difficulty);
-    app.game.place(mv.r, mv.c);
-    app.busy = false;
-    Render.draw(app.game);
-    if (app.game.winner) return endGame(app.game.winner);
-    setStatus('白棋落子');
+  aiTimer = setTimeout(() => {
+    aiTimer = null;
+    doAiMove();
   }, 280);
+}
+
+function afterMove() {
+  if (app.game.winner) return endGame(app.game.winner);
+  Render.draw(app.game);
+  if (app.game.current !== app.human) scheduleAi();
+  else setStatus(app.game.current === BLACK ? '黑棋落子' : '白棋落子');
 }
 
 function onTap(r, c) {
