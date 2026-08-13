@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#7b4a2b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="五子棋">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <title>五子棋</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div id="status" class="status">黑棋先手</div>
+    </header>
+
+    <div id="controls">
+      <div class="segmented" id="difficulty">
+        <button data-diff="easy" class="seg-btn">简单</button>
+        <button data-diff="hard" class="seg-btn active">困难</button>
+      </div>
+
+      <div class="segmented" id="colorPick">
+        <button data-color="black" class="seg-btn active">先手黑</button>
+        <button data-color="white" class="seg-btn">后手白</button>
+      </div>
+
+      <button id="newGame" class="btn">新一局</button>
+    </div>
+
+    <div id="boardWrap">
+      <canvas id="board"></canvas>
+    </div>
+
+    <footer id="hint">点击棋盘落子 · 五子连珠获胜</footer>
+  </div>
+
+  <div id="overlay" class="hidden">
+    <div class="card">
+      <div id="overlayTitle" class="card-title"></div>
+      <div id="overlaySub" class="card-sub"></div>
+      <button id="again" class="btn primary">再来一局</button>
+    </div>
+  </div>
+
+  <script src="js/game.js"></script>
+  <script src="js/ai.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
