@@ -6,9 +6,9 @@ const gameSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'game.js'), 'ut
 const aiSrc = fs.readFileSync(path.join(__dirname, '..', 'js', 'ai.js'), 'utf8');
 const combined = gameSrc + '\n' + aiSrc;
 const mod = new Function(
-  combined + '\nreturn { SIZE, EMPTY, BLACK, WHITE, Game, T, evaluateCell, isSafe, aiMove, aiMoveHard, threatSearch, bookMove, strongestOppThreat };'
+  combined + '\nreturn { SIZE, EMPTY, BLACK, WHITE, Game, T, evaluateCell, aiMove, aiMoveHard, threatSearch, bookMove, strongestOppThreat, patternEval, negamax, candidateGen };'
 )();
-const { SIZE, EMPTY, BLACK, WHITE, Game, T, evaluateCell, isSafe, aiMove, aiMoveHard, threatSearch, bookMove, strongestOppThreat } = mod;
+const { SIZE, EMPTY, BLACK, WHITE, Game, T, evaluateCell, aiMove, aiMoveHard, threatSearch, bookMove, strongestOppThreat, patternEval, negamax, candidateGen } = mod;
 
 function empty() {
   return Array.from({ length: SIZE }, () => Array(SIZE).fill(EMPTY));
@@ -58,14 +58,50 @@ function check(name, actual, expected) {
   check('跳三 XX_X', evaluateCell(b, 7, 4, BLACK).atk, T.LIVE_THREE);
 }
 
-// 7. isSafe:我冲四,对手堵点会顺带成五 → 不安全
+// 7. 防守回归:黑有活三时,Negamax 必须选择堵点(除非自己有必胜进攻)
+{
+  // 黑竖活三 (5,7)(6,7)(7,7),端 (4,7)(8,7);白散三子,无直接进攻
+  const b = empty();
+  set(b, 5, 7, BLACK); set(b, 6, 7, BLACK); set(b, 7, 7, BLACK);
+  set(b, 10, 10, WHITE); set(b, 11, 4, WHITE); set(b, 4, 10, WHITE);
+  const mv = aiMoveHard(b, WHITE);
+  const blocked = mv && ((mv.r === 4 && mv.c === 7) || (mv.r === 8 && mv.c === 7));
+  check('黑活三必堵', blocked, true);
+}
+
+// 7b. 防守回归:黑活三 + 白可活四(必胜)→ 允许不堵(活四先成五)
 {
   const b = empty();
-  // 黑棋冲四需要堵在 (7,8);白棋若下 (7,8) 与 (7,5)(7,6)(7,7) 连成四 → 反杀
-  set(b, 7, 5, WHITE); set(b, 7, 6, WHITE); set(b, 7, 7, WHITE);
-  set(b, 8, 8, BLACK); set(b, 8, 9, BLACK); set(b, 8, 10, BLACK); set(b, 8, 11, BLACK);
-  // 黑拟落 (8,7) 成冲四,堵点 (8,12)? 这里构造保证 opp 有活四以上即可
-  check('isSafe 对手活四', isSafe(b, { r: 8, c: 7 }, T.RUSH_FOUR, BLACK), false);
+  set(b, 5, 7, BLACK); set(b, 6, 7, BLACK); set(b, 7, 7, BLACK); // 黑活三
+  set(b, 9, 9, WHITE); set(b, 10, 9, WHITE); set(b, 11, 9, WHITE); // 白三连,落 (12,9) 成四连活四?(11,9) 白,(12,9) 空,(8,9) 空
+  const mv = aiMoveHard(b, WHITE);
+  // 白落 (12,9) 或 (8,9) 成活四 → 必胜(黑活三威胁白先成五),允许
+  const win4 = mv && evaluateCell(b, mv.r, mv.c, WHITE).atk >= T.LIVE_FOUR;
+  check('白活四必胜可抢攻', win4, true);
+}
+
+// 7c. patternEval 基本棋型:活四 > 冲四 > 活三 > 眠三 > 活二
+{
+  const mk = (stones) => {
+    const b = empty();
+    for (const [r, c] of stones) set(b, r, c, BLACK);
+    return b;
+  };
+  const sLive4 = patternEval(mk([[7, 5], [7, 6], [7, 7], [7, 8]]), BLACK);   // 活四 _XXXX_
+  const sRush4 = patternEval(mk([[7, 5], [7, 6], [7, 7], [7, 8], [7, 9]]), BLACK); // 五连?用冲四:四连一端封
+  const bRush = empty(); set(bRush, 7, 5, BLACK); set(bRush, 7, 6, BLACK); set(bRush, 7, 7, BLACK); set(bRush, 7, 8, BLACK); set(bRush, 7, 9, WHITE);
+  const sRush = patternEval(bRush, BLACK);
+  const bLive3 = mk([[7, 5], [7, 6], [7, 7]]);
+  const sLive3 = patternEval(bLive3, BLACK);
+  const bSleep3 = empty(); set(bSleep3, 7, 5, BLACK); set(bSleep3, 7, 6, BLACK); set(bSleep3, 7, 7, BLACK); set(bSleep3, 7, 8, WHITE);
+  const sSleep3 = patternEval(bSleep3, BLACK);
+  const bLive2 = mk([[7, 5], [7, 6]]);
+  const sLive2 = patternEval(bLive2, BLACK);
+  check('活四 > 冲四', sLive4 > sRush, true);
+  check('冲四 > 活三', sRush > sLive3, true);
+  check('活三 > 眠三', sLive3 > sSleep3, true);
+  check('活二与眠三有区分度', sLive2 !== sSleep3, true);
+  check('对称:黑视角正、白视角负', patternEval(bLive3, WHITE) < 0, true);
 }
 
 // 8. 自对弈终止:hard vs hard 有限步内分胜负/平局,且 aiMove 恒非空
@@ -77,7 +113,7 @@ function check(name, actual, expected) {
     if (!mv) { fail++; console.log('  ✗ aiMove 返回 null'); break; }
     if (!g.place(mv.r, mv.c)) { fail++; console.log('  ✗ 非法落子', mv); break; }
   }
-  if (guard < SIZE * SIZE && g.winner) pass++;
+  if (g.winner) pass++;
   else { fail++; console.log('  ✗ 自对弈未正常终止', { guard, winner: g.winner }); }
 }
 

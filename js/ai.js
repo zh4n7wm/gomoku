@@ -15,9 +15,9 @@ const DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
 // ---- hard 模式的搜索预算与 beam 宽度(实测后可调) ----
 const VCF_DEPTH = 7, VCF_NODES = 1000;          // 连冲杀(VCF)
 const VCT_DEPTH = 6, VCT_NODES = 1500;          // 活三连攻(VCT)
-const SAFE_DEPTH = 4, SAFE_NODES = 200;         // isSafe 里的对手 VCF 复核
-// 全局局面评分中各级威胁点的权重(T.NONE..FIVE)
-const THREAT_WEIGHT = [0, 10, 50, 500, 1000, 10000, 1000000];
+// ---- Pattern Evaluation 棋型权重(NONE/LIVE_TWO/SLEEP_THREE/LIVE_THREE/RUSH_FOUR/LIVE_FOUR/FIVE) ----
+const PAT_WEIGHT = [0, 2000, 1200, 60000, 100000, 1000000, 10000000];
+const WIN_SCORE = 100000000;                    // 成五评分(搜索内远超评估分)
 
 function isOpen(board, r, c, dr, dc, k) {
   const rr = r + dr * k, cc = c + dc * k;
@@ -158,16 +158,109 @@ function atkInfo(board, r, c, player) {
   return { atk, atkDirs };
 }
 
-// 全局威胁势评分:统计双方所有候选点「落子可形成的威胁」加权差。
-// 威胁点数越多、等级越高,局面越主动;正数 = player 占优。
-function evaluateBoard(board, player) {
+// ---- Pattern Evaluation:全局面棋型评估(逐线扫描) ----
+
+// 统计一条线上 color 方的棋型贡献(连续段 + 跳棋型)
+function linePatterns(line, color) {
+  let s = 0;
+  const n = line.length;
+  // 连续段
+  let i = 0;
+  while (i < n) {
+    if (line[i] !== color) { i++; continue; }
+    let j = i;
+    while (j < n && line[j] === color) j++;
+    const len = j - i;
+    const lOpen = i > 0 ? line[i - 1] === EMPTY : false;
+    const rOpen = j < n ? line[j] === EMPTY : false;
+    if (len >= 5) s += PAT_WEIGHT[6];
+    else if (len === 4) s += PAT_WEIGHT[lOpen && rOpen ? 5 : 4];
+    else if (len === 3) s += PAT_WEIGHT[lOpen && rOpen ? 3 : 2];
+    else if (len === 2) s += PAT_WEIGHT[lOpen && rOpen ? 1 : 0];
+    i = j;
+  }
+  // 跳棋型(5 格窗口,只处理内部有缺口的)
+  for (let w = 0; w <= n - 5; w++) {
+    const win = line.slice(w, w + 5);
+    let cnt = 0;
+    let first = -1, last = -1, hasOpp = false;
+    for (let k = 0; k < 5; k++) {
+      const v = win[k];
+      if (v === color) { cnt++; if (first < 0) first = k; last = k; }
+      else if (v === 3 - color) { hasOpp = true; break; }
+    }
+    if (hasOpp || cnt < 3) continue;
+    if (cnt === 4 && last - first === 4) {
+      // 跳四 X_XXX / XX_XX / XXX_X:两端开放 → 跳活四,否则冲四
+      const lOpen = w > 0 && line[w - 1] === EMPTY;
+      const rOpen = w + 5 < n && line[w + 5] === EMPTY;
+      s += PAT_WEIGHT[lOpen && rOpen ? 5 : 4];
+    } else if (cnt === 3 && last - first === 3) {
+      // 跳三 XX_X / X_XX:两端开放 → 活三
+      const lIdx = w + first - 1, rIdx = w + last + 1;
+      const lOpen = lIdx >= 0 && lIdx < n && line[lIdx] === EMPTY;
+      const rOpen = rIdx >= 0 && rIdx < n && line[rIdx] === EMPTY;
+      if (lOpen && rOpen) s += PAT_WEIGHT[3];
+    }
+  }
+  return s;
+}
+
+// 收集棋盘所有行/列/对角线(长度 >= 5)
+function allLines(board) {
+  const lines = [];
+  for (let r = 0; r < SIZE; r++) lines.push(board[r]);
+  for (let c = 0; c < SIZE; c++) {
+    const col = [];
+    for (let r = 0; r < SIZE; r++) col.push(board[r][c]);
+    lines.push(col);
+  }
+  for (let d = -(SIZE - 1); d <= SIZE - 1; d++) { // 方向 (1,1)
+    const diag = [];
+    for (let r = 0; r < SIZE; r++) {
+      const c = r + d;
+      if (c >= 0 && c < SIZE) diag.push(board[r][c]);
+    }
+    if (diag.length >= 5) lines.push(diag);
+  }
+  for (let s = 0; s <= 2 * (SIZE - 1); s++) { // 方向 (1,-1)
+    const diag = [];
+    for (let r = 0; r < SIZE; r++) {
+      const c = s - r;
+      if (c >= 0 && c < SIZE) diag.push(board[r][c]);
+    }
+    if (diag.length >= 5) lines.push(diag);
+  }
+  return lines;
+}
+
+// 全局面棋型评分:player 视角,正数 = player 占优
+function patternEval(board, player) {
   const opp = 3 - player;
+  const lines = allLines(board);
   let my = 0, op = 0;
-  for (const { r, c } of getCandidates(board)) {
-    my += THREAT_WEIGHT[atkInfo(board, r, c, player).atk];
-    op += THREAT_WEIGHT[atkInfo(board, r, c, opp).atk];
+  for (const line of lines) {
+    my += linePatterns(line, player);
+    op += linePatterns(line, opp);
   }
   return my - op;
+}
+
+// 落子 (r,c) 后 color 是否成五(就地棋盘用)
+function checkWinAt(board, r, c, color) {
+  for (const [dr, dc] of DIRS) {
+    let count = 1;
+    for (const s of [1, -1]) {
+      let rr = r + dr * s, cc = c + dc * s;
+      while (rr >= 0 && cc >= 0 && rr < SIZE && cc < SIZE && board[rr][cc] === color) {
+        count++;
+        rr += dr * s;
+        cc += dc * s;
+      }
+    }
+    if (count >= 5) return true;
+  }
+  return false;
 }
 
 function neighborScore(board, r, c, player) {
@@ -331,9 +424,16 @@ function threatSearch(board, player, minThreat, depth, budget) {
   }
   if (!evals.length) return null;
 
-  // 一手成五 / 活四 = 必赢
+  // 一手成五必赢;活四在对手无单步成五时必赢(否则对手先杀,活四无效)
   for (const e of evals) {
-    if (e.atk >= T.LIVE_FOUR) return { r: e.r, c: e.c };
+    if (e.atk >= T.FIVE) return { r: e.r, c: e.c };
+  }
+  for (const e of evals) {
+    if (e.atk === T.LIVE_FOUR) {
+      if (strongestOppThreat(placeStone(board, e.r, e.c, player), opp) < T.FIVE) {
+        return { r: e.r, c: e.c };
+      }
+    }
   }
 
   // 对手已有活四/成五(且我无法一手化解,上面已排除)→ 此路不通
@@ -378,75 +478,111 @@ function strongestOppThreat(board, opp) {
   return best;
 }
 
-// 安全判定:落 M 后对手不能立即/下一步反杀,也不能有连冲杀(VCF)后手。
-// 对手能造成 FIVE → 必死;对手有活三/冲四/活四级威胁时,必须自己也做出冲四+
-// (用进攻逼对手先应我),否则不安全。
-function isSafe(board, M, myAtk, player) {
-  const opp = 3 - player;
-  const sim = placeStone(board, M.r, M.c, player);
-  const oppBest = strongestOppThreat(sim, opp);
-
-  if (oppBest === T.FIVE) return false;      // 对手直接成五,必死
-  if (oppBest >= T.LIVE_FOUR) return false;  // 对手活四,下一手成五,已挡不住
-  if (oppBest < T.LIVE_THREE) {
-    // 我化解了对手即时威胁,但要确认对手没有两步以上的连冲杀(VCF)
-    if (threatSearch(sim, opp, T.RUSH_FOUR, SAFE_DEPTH, { nodes: SAFE_NODES })) return false;
-    return true;
+// ---- Zobrist 哈希 + 置换表 ----
+const ZB = (() => {
+  let seed = 0x9E3779B9;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+  const t = [];
+  for (let r = 0; r < SIZE; r++) {
+    t[r] = [];
+    for (let c = 0; c < SIZE; c++) t[r][c] = [0, rnd() | 0, rnd() | 0];
   }
+  return t;
+})();
 
-  // 对手有活三/冲四级威胁:我的落子必须能逼对手先应我
-  if (myAtk >= T.LIVE_FOUR) return true;     // 我活四/成五,对手只能堵我
-  if (myAtk === T.RUSH_FOUR) {
-    const blocks = blockPoints(sim, M, player);
-    if (blocks.length >= 2) return true;     // 双冲四,堵不过来,我胜
-    if (blocks.length === 1) {
-      // 对手被迫堵这一点:不能顺带成五/活四反杀,也不能借堵点展开连冲杀(VCF)
-      const b = blocks[0];
-      const sim2 = placeStone(sim, b.r, b.c, opp);
-      if (evaluateCell(sim, b.r, b.c, opp).atk >= T.LIVE_FOUR) return false;
-      if (threatSearch(sim2, opp, T.RUSH_FOUR, SAFE_DEPTH, { nodes: SAFE_NODES })) return false;
-      return true;
+const TT_LIMIT = 300000;
+const TT = new Map();
+const TT_EXACT = 0, TT_LOWER = 1, TT_UPPER = 2;
+
+// 全棋盘 Zobrist 哈希(搜索根层初始化用)
+function boardHash(board) {
+  let h = 0;
+  for (let r = 0; r < SIZE; r++) {
+    for (let c = 0; c < SIZE; c++) {
+      const v = board[r][c];
+      if (v) h ^= ZB[r][c][v];
     }
-    return false;
   }
-  return false; // 我只有活三/眠三,无法逼迫对手,不安全
+  return h;
 }
 
-// 多层前瞻(minimax):我落子 → 对手应对 → 再评估,用全局威胁势评分。
-// 正常局面走 3 层找进攻/做棋(defensive=false);对手有威胁时走防守优先排序,
-// 挑「堵完仍不被反杀」的点(defensive=true)。返回最优首手或 null。
-function lookahead(board, player, defensive) {
-  const BEAM = [10, 6, 4]; // 各层候选宽度
+// ---- 候选点生成:全棋盘候选按「进攻/防守/双威胁/邻域活性」启发式排序取 top n ----
+// 关键点(一子定生死:自己成五/活四,或对方成五/活四的堵点)无条件保留,不受 beam 截断。
+function candidateGen(board, player, n) {
+  const forced = [], rest = [];
+  for (const { r, c } of getCandidates(board)) {
+    // 预筛:邻域(半径2)内至少 2 个己方/对方子,否则不可能形成即时威胁
+    if (countNear(board, r, c, player, 2) + countNear(board, r, c, 3 - player, 2) < 2) continue;
+    const e = evaluateCell(board, r, c, player);
+    const item = {
+      r, c, atk: e.atk, def: e.def, defMulti: e.defMulti,
+      score: e.atk * 100 + e.def * 50 + e.defMulti * 40 + neighborScore(board, r, c, player)
+    };
+    if (e.atk >= T.LIVE_FOUR || e.def >= T.LIVE_FOUR) forced.push(item);
+    else rest.push(item);
+  }
+  rest.sort((a, b) => b.score - a.score);
+  return forced.concat(rest.slice(0, Math.max(0, n - forced.length)));
+}
 
-  const quick = (bd, e, turn, isOppTurn) => {
-    if (isOppTurn) return e.atk * 100 + e.def * 40 + e.defMulti * 30 + neighborScore(bd, e.r, e.c, turn);
-    if (defensive) return e.def * 100 + e.atk * 40 + e.defMulti * 30 + neighborScore(bd, e.r, e.c, turn);
-    return e.atk * 100 + e.def * 40 + e.defMulti * 30 + neighborScore(bd, e.r, e.c, turn);
-  };
+// ---- Negamax + Alpha-Beta 剪枝 + 置换表 ----
+const SEARCH_BEAM = [0, 5, 7, 9, 11, 13]; // depth(1..5) → 候选数
+const SEARCH_DEPTH = 5;
+const SEARCH_TIME_MS = 400;               // 单步搜索时间预算(ms)
 
-  function rec(bd, turn, depth, isOppTurn) {
-    const beam = BEAM[depth - 1];
-    const evals = getCandidates(bd).map(({ r, c }) => ({ r, c, ...evaluateCell(bd, r, c, turn) }));
-    const top = evals.slice().sort((x, y) => quick(bd, y, turn, isOppTurn) - quick(bd, x, turn, isOppTurn)).slice(0, beam);
-    if (!top.length) return { move: null, score: isOppTurn ? Infinity : -Infinity };
-
-    let bestMove = null;
-    let bestScore = isOppTurn ? Infinity : -Infinity;
-    for (const e of top) {
-      const sim = placeStone(bd, e.r, e.c, turn);
-      let score;
-      if (depth === 1) {
-        score = evaluateBoard(sim, player);
-      } else {
-        score = rec(sim, 3 - turn, depth - 1, !isOppTurn).score;
-      }
-      if (isOppTurn ? score < bestScore : score > bestScore) { bestScore = score; bestMove = e; }
-    }
-    return { move: bestMove, score: bestScore };
+function negamax(board, player, depth, alpha, beta, hash, ply) {
+  // 置换表:命中且深度足够则直接用(含 PV move)
+  const tt = TT.get(hash);
+  if (tt && tt.depth >= depth) {
+    if (tt.flag === TT_EXACT) return { score: tt.score, move: tt.move };
+    if (tt.flag === TT_LOWER && tt.score >= beta) return { score: tt.score, move: tt.move };
+    if (tt.flag === TT_UPPER && tt.score <= alpha) return { score: tt.score, move: tt.move };
   }
 
-  const res = rec(board, player, 3, false);
-  return res.move;
+  const cands = candidateGen(board, player, SEARCH_BEAM[depth]);
+  if (!cands.length) return { score: patternEval(board, player), move: null };
+  // PV move 优先:置换表记录的上一轮最优首手先搜,剪枝效率大幅提升
+  if (tt && tt.move) {
+    const idx = cands.findIndex(c => c.r === tt.move.r && c.c === tt.move.c);
+    if (idx > 0) { const [m] = cands.splice(idx, 1); cands.unshift(m); }
+  }
+
+  let best = -Infinity, bestMove = cands[0];
+  const alpha0 = alpha;
+  for (const mv of cands) {
+    board[mv.r][mv.c] = player;                       // 就地落子(搜索内不拷贝棋盘)
+    const h2 = hash ^ ZB[mv.r][mv.c][player];
+    let score;
+    if (checkWinAt(board, mv.r, mv.c, player)) {
+      score = WIN_SCORE - ply;                        // 成五,越快越好
+    } else if (depth <= 1) {
+      score = patternEval(board, player);
+    } else {
+      score = -negamax(board, 3 - player, depth - 1, -beta, -alpha, h2, ply + 1).score;
+    }
+    board[mv.r][mv.c] = EMPTY;                        // 撤销
+    if (score > best) { best = score; bestMove = mv; }
+    if (best > alpha) alpha = best;
+    if (alpha >= beta) break;                         // Alpha-Beta 剪枝
+  }
+
+  const flag = best <= alpha0 ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
+  if (TT.size > TT_LIMIT) TT.clear();
+  TT.set(hash, { depth, score: best, flag, move: bestMove });
+  return { score: best, move: bestMove };
+}
+
+// 迭代加深:逐层加深,超时返回上一层完整结果(保证响应时间)
+function searchMove(board, player, maxDepth, timeMs) {
+  const deadline = Date.now() + timeMs;
+  let bestMove = null;
+  for (let d = 1; d <= maxDepth; d++) {
+    const t0 = Date.now();
+    const r = negamax(board, player, d, -Infinity, Infinity, boardHash(board), 0);
+    bestMove = r.move;
+    if (Date.now() - t0 > deadline - Date.now()) break; // 该层耗时超过剩余预算
+  }
+  return bestMove;
 }
 
 // 开局库:前 3 手按标准定式走,保证开局不劣(黑 1 天元;白 2 贴黑 1 斜连;
@@ -517,9 +653,6 @@ function bookMove(board, player) {
   return null;
 }
 
-// 主动进攻度分组 + 惯性评分
-const comboDirs = (e) => e.atkDirs.filter(x => x >= T.LIVE_THREE).length;
-
 function aiMoveHard(board, player) {
   const opp = 3 - player;
 
@@ -530,59 +663,31 @@ function aiMoveHard(board, player) {
   const cands = getCandidates(board);
   const evals = cands.map(({ r, c }) => ({ r, c, ...evaluateCell(board, r, c, player) }));
 
-  // 1. 直接取胜:成五 / 活四
-  const wins = evals.filter(e => e.atk >= T.LIVE_FOUR);
+  // 1. 直接取胜:成五必走;活四仅在对手无单步成五时走(否则对手先杀,活四无效)
+  const wins = evals.filter(e => e.atk >= T.FIVE);
   if (wins.length) return pickBest(wins, e => e.atk * 10 + e.defMulti);
+  const live4 = evals.filter(e => e.atk === T.LIVE_FOUR &&
+    strongestOppThreat(placeStone(board, e.r, e.c, player), opp) < T.FIVE);
+  if (live4.length) return pickBest(live4, e => e.atk * 10 + e.defMulti);
 
   // 2. 连冲杀(VCF)
   const vcf = threatSearch(board, player, T.RUSH_FOUR, VCF_DEPTH, { nodes: VCF_NODES });
   if (vcf) return vcf;
 
-  // 3. 对手即时威胁
+  // 3. 活三连攻(VCT)
   const underPressure = strongestOppThreat(board, opp) >= T.LIVE_THREE;
-
-  // 4. 活三连攻(VCT)——对手有威胁时缩减预算(对攻机会少)
   const vct = threatSearch(board, player, T.LIVE_THREE, VCT_DEPTH,
     { nodes: underPressure ? VCT_NODES >> 2 : VCT_NODES });
   if (vct) return vct;
 
-  const g2 = evals.filter(e => comboDirs(e) >= 2);      // 一手双威胁(冲四活三/双三)
-  const g1 = evals.filter(e => e.atk === T.RUSH_FOUR);  // 一手冲四
-  const g3 = evals.filter(e => e.atk === T.LIVE_THREE); // 一手活三
-  const g4 = evals.filter(e => e.def >= T.LIVE_THREE);  // 堵对手活三/冲四
+  // 4. Negamax + Alpha-Beta + Zobrist + 迭代加深:主搜索。
+  //    深度 5 能看穿「不堵对方活三 → 对方活四 → 对方成五」,自动选防守点。
+  const mv = searchMove(board, player, SEARCH_DEPTH, SEARCH_TIME_MS);
+  if (mv) return mv;
 
-  const score = (e) => e.atk * 100 + e.def * 40 + e.defMulti * 30 + neighborScore(board, e.r, e.c, player);
-
-  // 5. 对手当前无即时威胁(≤眠三):多层前瞻选全局最优,再按主动性兜底
-  if (!underPressure) {
-    const mv = lookahead(board, player);
-    if (mv) return mv;
-    const pool = (g2.length && g2) || (g1.length && g1) || (g3.length && g3) || evals;
-    return pickBest(pool, score);
-  }
-
-  // 6. 对手有活三/冲四/活四/成五:先试防守型前瞻(能看到「堵完仍被反杀」),
-  //    再逐组做强化安全检查,只走安全的(isSafe 内含对手 VCF 复核)
-  {
-    const la = lookahead(board, player, true);
-    if (la && isSafe(board, la, evaluateCell(board, la.r, la.c, player).atk, player)) return la;
-  }
-  for (const group of [g2, g1, g3, g4]) {
-    if (!group.length) continue;
-    const ranked = group.slice().sort((x, y) => score(y) - score(x)).slice(0, 6);
-    const safe = ranked.filter(e => isSafe(board, e, e.atk, player));
-    if (safe.length) return pickBest(safe, score);
-  }
-
-  // 7. 全部不安全:全候选里找安全的(通常是堵点);再没有就是被逼到绝路
-  const rankedAll = evals.slice().sort((x, y) => score(y) - score(x)).slice(0, 6);
-  const fallback = rankedAll.filter(e => isSafe(board, e, e.atk, player));
-  if (fallback.length) return pickBest(fallback, score);
-
-  // 8. 绝路:damage control,让对手威胁最小、自损最小
-  const scored = evals.map(e => ({ ...e, oppBest: strongestOppThreat(placeStone(board, e.r, e.c, player), opp) }));
-  const min = Math.min(...scored.map(e => e.oppBest));
-  return pickBest(scored.filter(e => e.oppBest === min), e => e.atk * 100 + neighborScore(board, e.r, e.c, player));
+  // 5. 兜底:启发式评分(搜索极端情况下不可用时)
+  const score = (e) => e.atk * 100 + e.def * 50 + e.defMulti * 40 + neighborScore(board, e.r, e.c, player);
+  return pickBest(evals, score);
 }
 
 function placeStone(board, r, c, player) {
