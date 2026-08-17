@@ -102,6 +102,12 @@ function check(name, actual, expected) {
   check('活三 > 眠三', sLive3 > sSleep3, true);
   check('活二与眠三有区分度', sLive2 !== sSleep3, true);
   check('对称:黑视角正、白视角负', patternEval(bLive3, WHITE) < 0, true);
+  // 跳三 XX_X(子 (7,4)(7,6)(7,7),缺口 (7,5),两端开放)不重复计数,但权重高于连续活三:
+  // 修复后 = 跳活三(冲四档 100000)+ 内部活二(2000);重复计数时是 2× 连续活三(120000)
+  const bJump3 = empty();
+  set(bJump3, 7, 4, BLACK); set(bJump3, 7, 6, BLACK); set(bJump3, 7, 7, BLACK);
+  const sJump = patternEval(bJump3, BLACK);
+  check('跳三不重复计数且权重大于连续三', sJump > sLive3 && sJump < sLive3 * 2, true);
 }
 
 // 8. 自对弈终止:hard vs hard 有限步内分胜负/平局,且 aiMove 恒非空

@@ -41,7 +41,7 @@ function newGame() {
 function doAiMove() {
   const mv = aiMove(app.game.board, app.ai, app.difficulty);
   if (!mv) { app.busy = false; return; } // 防御性兜底:理论上 aiMove 恒有解
-  app.game.place(mv.r, mv.c);
+  if (!app.game.place(mv.r, mv.c)) { app.busy = false; return; } // 兜底:非法落子则放弃本手
   app.busy = false;
   Render.draw(app.game);
   if (app.game.winner) return endGame(app.game.winner);

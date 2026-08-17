@@ -195,12 +195,14 @@ function linePatterns(line, color) {
       const lOpen = w > 0 && line[w - 1] === EMPTY;
       const rOpen = w + 5 < n && line[w + 5] === EMPTY;
       s += PAT_WEIGHT[lOpen && rOpen ? 5 : 4];
-    } else if (cnt === 3 && last - first === 3) {
-      // 跳三 XX_X / X_XX:两端开放 → 活三
+    } else if (cnt === 3 && last - first === 3 && first === 0) {
+      // 跳三 XX_X / X_XX,两端开放 → 活三。仅统计模式起点窗口,
+      // 避免跨两个 5 窗口的跳三被重复计数(连续活三只计一次)。
+      // 跳三比连续活三更难防,评估权重更高(接近冲四)。
       const lIdx = w + first - 1, rIdx = w + last + 1;
       const lOpen = lIdx >= 0 && lIdx < n && line[lIdx] === EMPTY;
       const rOpen = rIdx >= 0 && rIdx < n && line[rIdx] === EMPTY;
-      if (lOpen && rOpen) s += PAT_WEIGHT[3];
+      if (lOpen && rOpen) s += PAT_WEIGHT[4]; // 跳活三按冲四档评估(100000)
     }
   }
   return s;
@@ -493,6 +495,7 @@ const ZB = (() => {
 const TT_LIMIT = 300000;
 const TT = new Map();
 const TT_EXACT = 0, TT_LOWER = 1, TT_UPPER = 2;
+const SearchTimeout = {};                 // 迭代加深超时信号
 
 // 全棋盘 Zobrist 哈希(搜索根层初始化用)
 function boardHash(board) {
@@ -522,7 +525,11 @@ function candidateGen(board, player, n) {
     else rest.push(item);
   }
   rest.sort((a, b) => b.score - a.score);
-  return forced.concat(rest.slice(0, Math.max(0, n - forced.length)));
+  if (forced.length >= n) {             // 关键点过多时按评分截断,避免 beam 膨胀
+    forced.sort((a, b) => b.score - a.score);
+    return forced.slice(0, n);
+  }
+  return forced.concat(rest.slice(0, n - forced.length));
 }
 
 // ---- Negamax + Alpha-Beta 剪枝 + 置换表 ----
@@ -530,10 +537,16 @@ const SEARCH_BEAM = [0, 5, 7, 9, 11, 13]; // depth(1..5) → 候选数
 const SEARCH_DEPTH = 5;
 const SEARCH_TIME_MS = 400;               // 单步搜索时间预算(ms)
 
-function negamax(board, player, depth, alpha, beta, hash, ply) {
-  // 置换表:命中且深度足够则直接用(含 PV move)
+// rootStones:根层棋子数,用于 TT 命中校验(缓解 32 位哈希碰撞);
+// nodeCount:跨层累计节点计数,配合 deadline 在超时后中止当前层。
+function negamax(board, player, depth, alpha, beta, hash, ply, rootStones, nodeCount, deadline) {
+  // 时间预算:每 256 个节点检查一次,超时立即中止(不影响已完成的浅层结果)
+  if ((++nodeCount.n & 255) === 0 && Date.now() > deadline) throw SearchTimeout;
+  const stones = rootStones + ply;
+
+  // 置换表:命中且深度足够、子数一致则直接用(含 PV move)
   const tt = TT.get(hash);
-  if (tt && tt.depth >= depth) {
+  if (tt && tt.depth >= depth && tt.stones === stones) {
     if (tt.flag === TT_EXACT) return { score: tt.score, move: tt.move };
     if (tt.flag === TT_LOWER && tt.score >= beta) return { score: tt.score, move: tt.move };
     if (tt.flag === TT_UPPER && tt.score <= alpha) return { score: tt.score, move: tt.move };
@@ -542,7 +555,7 @@ function negamax(board, player, depth, alpha, beta, hash, ply) {
   const cands = candidateGen(board, player, SEARCH_BEAM[depth]);
   if (!cands.length) return { score: patternEval(board, player), move: null };
   // PV move 优先:置换表记录的上一轮最优首手先搜,剪枝效率大幅提升
-  if (tt && tt.move) {
+  if (tt && tt.move && tt.stones === stones) {
     const idx = cands.findIndex(c => c.r === tt.move.r && c.c === tt.move.c);
     if (idx > 0) { const [m] = cands.splice(idx, 1); cands.unshift(m); }
   }
@@ -558,7 +571,7 @@ function negamax(board, player, depth, alpha, beta, hash, ply) {
     } else if (depth <= 1) {
       score = patternEval(board, player);
     } else {
-      score = -negamax(board, 3 - player, depth - 1, -beta, -alpha, h2, ply + 1).score;
+      score = -negamax(board, 3 - player, depth - 1, -beta, -alpha, h2, ply + 1, rootStones, nodeCount, deadline).score;
     }
     board[mv.r][mv.c] = EMPTY;                        // 撤销
     if (score > best) { best = score; bestMove = mv; }
@@ -567,20 +580,33 @@ function negamax(board, player, depth, alpha, beta, hash, ply) {
   }
 
   const flag = best <= alpha0 ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
-  if (TT.size > TT_LIMIT) TT.clear();
-  TT.set(hash, { depth, score: best, flag, move: bestMove });
+  const old = TT.get(hash);
+  if (!old || old.depth <= depth) {                   // 深度优先替换,避免浅层覆盖深层
+    if (TT.size > TT_LIMIT) TT.clear();
+    TT.set(hash, { depth, score: best, flag, move: bestMove, stones });
+  }
   return { score: best, move: bestMove };
 }
 
-// 迭代加深:逐层加深,超时返回上一层完整结果(保证响应时间)
+// 迭代加深:逐层加深;当前层超时则中止并返回上一层完整结果(保证响应时间)。
+// 在棋盘副本上搜索:超时中断会留下未撤销的落子,不能污染真实棋盘。
 function searchMove(board, player, maxDepth, timeMs) {
+  const work = board.map(row => row.slice());
   const deadline = Date.now() + timeMs;
+  let rootStones = 0;
+  for (let r = 0; r < SIZE; r++) {
+    for (let c = 0; c < SIZE; c++) if (work[r][c] !== EMPTY) rootStones++;
+  }
+  const nodeCount = { n: 0 };
   let bestMove = null;
   for (let d = 1; d <= maxDepth; d++) {
-    const t0 = Date.now();
-    const r = negamax(board, player, d, -Infinity, Infinity, boardHash(board), 0);
-    bestMove = r.move;
-    if (Date.now() - t0 > deadline - Date.now()) break; // 该层耗时超过剩余预算
+    try {
+      const r = negamax(work, player, d, -Infinity, Infinity, boardHash(work), 0, rootStones, nodeCount, deadline);
+      bestMove = r.move;
+    } catch (e) {
+      if (e !== SearchTimeout) throw e;
+      break;                                          // 超时:采用上一层(或本层已完成的浅层)结果
+    }
   }
   return bestMove;
 }
