@@ -1,4 +1,4 @@
-const CACHE = 'renju-v2';
+const CACHE = 'gomoku-v2';
 const ASSETS = [
   './',
   './index.html',
